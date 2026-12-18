@@ -45,6 +45,7 @@ function Main() {
                 <Col md={{ offset: 3, span: 6 }}>
                     <LanguageSwitch />
                     <Greeting />
+                    <h2 className="text-center text-muted mb-4">Todo App - Final-20223145</h2>
                     {/* 탭 전환 시 다시 불러오므로 등록/삭제 결과가 항상 반영된다 */}
                     <Tabs
                         defaultActiveKey="work"
