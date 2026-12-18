@@ -1,0 +1,112 @@
+name: secure-build-publish
+
+on:
+  push:
+    branches: [main]            # pull_request_target / issues 트리거 제거. main push 로만 실행
+  schedule:
+    - cron: "0 0 * * 1"         # 월요일 00:00 UTC = 월요일 09:00 KST (cron 은 UTC 기준)
+
+# 최상위 기본 권한은 최소로. 쓰기 권한은 필요한 job 에만 부여한다.
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-build-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: todo-gemini-agent-final
+
+jobs:
+  test:
+    runs-on: ubuntu-latest      # self-hosted 제거 (GitHub-hosted runner)
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # PR head 가 아니라 push 된 커밋을 그대로 체크아웃
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install and test
+        working-directory: backend   # requirements.txt / pytest.ini 는 backend/ 에 있다
+        run: |
+          pip install -r requirements.txt
+          python -m pytest
+
+  build:
+    needs: test                 # 오타(tests) 수정
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write           # ghcr.io push (GITHUB_TOKEN)
+      id-token: write           # AR 용 Workload Identity Federation (OIDC)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve image names
+        id: names
+        env:
+          OWNER: ${{ github.repository_owner }}
+          PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          AR_REPO: ${{ vars.GCP_AR_REPO }}
+          REGION: ${{ vars.GCP_REGION }}
+        run: |
+          {
+            echo "ghcr=ghcr.io/${OWNER,,}/${IMAGE_NAME}"
+            echo "ar=${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/${IMAGE_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      # 서비스 계정 키(JSON) 대신 WIF(keyless). 조건: 이 저장소의 main 에서만 토큰 교환 허용
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        id: gcp
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.gcp.outputs.access_token }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # 한 번 빌드해 두 레지스트리에 같은 불변 태그(커밋 SHA)로 push -> digest 가 동일
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: push
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            ${{ steps.names.outputs.ghcr }}:${{ github.sha }}
+            ${{ steps.names.outputs.ar }}:${{ github.sha }}
+
+      - name: Print image digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          GHCR_IMAGE: ${{ steps.names.outputs.ghcr }}
+          AR_IMAGE: ${{ steps.names.outputs.ar }}
+          SHA: ${{ github.sha }}
+        run: |
+          echo "image digest = ${DIGEST}"
+          echo "ghcr image   = ${GHCR_IMAGE}:${SHA}@${DIGEST}"
+          echo "ar image     = ${AR_IMAGE}:${SHA}@${DIGEST}"
